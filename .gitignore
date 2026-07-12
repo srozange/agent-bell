@@ -1,0 +1,28 @@
+# Sauvegardes de settings.json écrites par `install` et `ai-config`
+*.bak
+*.bak-*
+
+# Python (share/payload.py)
+__pycache__/
+*.py[cod]
+
+# WSL / Windows : Windows colle un flux "Zone.Identifier" sur les fichiers
+# téléchargés, que WSL expose comme de vrais fichiers dans le dépôt.
+*:Zone.Identifier
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Sons générés par `install` — ils vivent côté Windows
+# (%LOCALAPPDATA%\agent-bell\sounds) et se régénèrent depuis les .wav de Windows.
+# Cette règle n'est là que pour le cas où on en produit un dans l'arbre.
+*.wav
+
+# Sorties de debug / scratch
+/tmp/
+*.log
+
+# Éditeurs
+.vscode/
+.idea/
+*.swp

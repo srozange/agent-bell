@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# agent-bell — notifications sonores et Windows pour Claude Code, sous WSL2.
+
+set -euo pipefail
+
+AB_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
+# shellcheck source=lib/common.sh
+source "$AB_LIB/common.sh"
+# shellcheck source=lib/sounds.sh
+source "$AB_LIB/sounds.sh"
+# shellcheck source=lib/toast.sh
+source "$AB_LIB/toast.sh"
+# shellcheck source=lib/hooks.sh
+source "$AB_LIB/hooks.sh"
+
+cn_load_config
+
+usage() {
+  cat <<'EOF'
+agent-bell — notifications sonores + Windows pour Claude Code (WSL2)
+
+  install [--volume N] [--no-toast] [--no-sound] [--no-stop]
+                          Génère les sons et branche les hooks Claude Code.
+  uninstall               Retire les hooks (laisse les sons et la config).
+
+  volume <1-100>          Change le volume et régénère les sons.
+                          100 = maximum sans distorsion.
+  toggle sound|toast      Active/désactive un canal.
+  toggle stop             Notifier (ou non) à la fin de chaque réponse.
+  toggle persist          Le toast "permission" reste-t-il affiché jusqu'au clic.
+
+  notify <needs-you|done> Déclenche une notification. Appelé par les hooks.
+  test [needs-you|done]   Joue une notification pour vérifier (défaut: needs-you).
+
+  status                  Config active, hooks installés, état des toasts.
+  doctor                  Diagnostic complet de la chaîne.
+
+  ai-config "<demande>"   Délègue une modif de settings.json à `claude -p`
+                          (mode non interactif). Pour ce qui sort du cadre
+                          des sous-commandes ci-dessus.
+
+Le volume est gravé dans le .wav : aucun player ne sait le régler sous WSL2.
+Voir README.md, section « Impasses ».
+EOF
+}
+
+cmd_install() {
+  local vol="$AB_VOLUME"
+  while (( $# )); do
+    case "$1" in
+      --volume) vol="${2:?--volume attend une valeur}"; shift 2 ;;
+      --no-toast) AB_TOAST=0; shift ;;
+      --no-sound) AB_SOUND=0; shift ;;
+      --no-stop)  AB_STOP_HOOK=0; shift ;;
+      *) die "option inconnue : $1" ;;
+    esac
+  done
+  AB_VOLUME="$vol"
+
+  info "1/3  Génération des sons"
+  cn_generate "$AB_VOLUME"
+  info "2/3  Écriture de la config"
+  cn_save_config
+  info "     $AB_CONFIG"
+  info "3/3  Branchement des hooks Claude Code"
+  cn_hooks_apply install
+
+  cat <<EOF
+
+Installé. Redémarre Claude Code : les hooks ne sont lus qu'au démarrage.
+Vérifie ensuite avec /hooks, ou lance dès maintenant : agent-bell test
+EOF
+}
+
+cmd_uninstall() {
+  cn_hooks_apply uninstall
+  info "Hooks retirés. Sons conservés dans $(cn_sound_dir_win)"
+}
+
+cmd_volume() {
+  local vol="${1:?usage: agent-bell volume <1-100>}"
+  cn_generate "$vol"
+  AB_VOLUME="$vol"
+  cn_save_config
+  info "Volume: ${vol}%. Les hooks n'ont pas besoin d'être retouchés."
+}
+
+cmd_toggle() {
+  case "${1:-}" in
+    sound) AB_SOUND=$((1 - AB_SOUND));   info "son     : $AB_SOUND (1=actif)" ;;
+    toast) AB_TOAST=$((1 - AB_TOAST));   info "toast   : $AB_TOAST (1=actif)" ;;
+    persist) AB_PERSIST=$((1 - AB_PERSIST)); info "persist : $AB_PERSIST (1=le toast reste affiché)" ;;
+    stop)
+      AB_STOP_HOOK=$((1 - AB_STOP_HOOK))
+      info "hook Stop : $AB_STOP_HOOK (1=notifier aussi à la fin de chaque réponse)"
+      cn_save_config
+      cn_hooks_apply install   # ce réglage vit dans settings.json, il faut réécrire
+      return ;;
+    *) die "usage: agent-bell toggle sound|toast|stop|persist" ;;
+  esac
+  cn_save_config
+}
+
+# Appelé par les hooks, qui passent leur payload JSON sur stdin. C'est de là que
+# vient le contenu du toast : le message exact de Claude, le type de sollicitation
+# (permission ou attente), le projet, les tâches encore en cours.
+#
+# Un événement inconnu est une erreur d'usage : on échoue franchement, sinon un
+# hook mal écrit resterait silencieusement muet. En revanche l'échec d'une
+# notification (audio indisponible, toasts coupés) est absorbé : ça ne doit
+# jamais polluer la session Claude Code.
+cmd_notify() {
+  local ev="${1:?usage: agent-bell notify <needs-you|done>}"
+  cn_source_for "$ev" >/dev/null   # valide le nom de l'événement, sort en erreur sinon
+
+  # payload.py sort en 10 quand il n'y a rien à notifier : Claude n'attend pas
+  # (auth_success, agent_completed…) ou relance déjà après un stop hook.
+  local out rc=0
+  out="$(AB_NOTIFY_ON="$AB_NOTIFY_ON" AB_SOUND_ON="$AB_SOUND_ON" \
+         python3 "$AB_ROOT/share/payload.py" "$ev")" || rc=$?
+  (( rc == 10 )) && return 0
+  (( rc != 0 )) && out=''   # payload illisible : on notifie quand même, en dégradé
+
+  # 4e ligne : le son sonne-t-il pour CE type ? Décidé par payload.py, car ça
+  # dépend du notification_type, que seul lui a lu.
+  local title body attr sound
+  { read -r title; read -r body; read -r attr; read -r sound; } <<< "$out"
+  : "${title:=Claude Code}" "${body:=Notification}" "${sound:=1}"
+
+  # Une demande de permission bloque la session : le toast peut rester affiché.
+  local persist=0
+  [[ "$ev" == needs-you && "$AB_PERSIST" == 1 ]] && persist=1
+
+  (( AB_TOAST == 1 )) && { cn_toast "$title" "$body" "$attr" "$persist" || true; }
+  (( AB_SOUND == 1 && sound == 1 )) && { cn_play "$ev" || true; }
+  return 0
+}
+
+cmd_test() {
+  local ev="${1:-needs-you}"
+  info "Test « $ev » — son=$AB_SOUND toast=$AB_TOAST volume=${AB_VOLUME}%"
+  cmd_notify "$ev"
+  info "Envoyé. Un exit 0 ne prouve rien : c'est à l'oreille et à l'œil que ça se vérifie."
+}
+
+cmd_status() {
+  info "Config    $AB_CONFIG"
+  info "  volume  ${AB_VOLUME}%   son=$AB_SOUND   toast=$AB_TOAST   hook Stop=$AB_STOP_HOOK   persist=$AB_PERSIST"
+  info "  toast   : $AB_NOTIFY_ON"
+  info "  son     : $AB_SOUND_ON"
+  info "            (canaux distincts : élargir le toast n'élargit pas le son.)"
+  info "Sons      $(cn_sound_dir_win)"
+  local d; d="$(cn_sound_dir_wsl)"
+  local ev
+  while read -r ev; do
+    if [[ -f "$d/$ev.wav" ]]; then
+      info "  $(printf '%-12s' "$ev.wav") crête $(cn_peak_db "$d/$ev.wav") dB"
+    else
+      info "  $(printf '%-12s' "$ev.wav") ABSENT — lance: agent-bell install"
+    fi
+  done < <(cn_events)
+  info "Hooks     $AB_SETTINGS"
+  cn_hooks_status
+  info "Windows"
+  cn_toast_status | sed 's/^/  /'
+}
+
+cmd_doctor() {
+  local ok=0
+  info "== Outils =="
+  local c
+  for c in ffmpeg python3 powershell.exe; do
+    if command -v "$c" >/dev/null; then info "  OK      $c"
+    else info "  MANQUE  $c"; ok=1; fi
+  done
+
+  info "== Chemin audio =="
+  if powershell.exe -NoProfile -c \
+      "(New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Alarm03.wav').PlaySync()" >/dev/null 2>&1; then
+    info "  OK      SoundPlayer répond (tu devrais avoir entendu une alarme)"
+  else
+    info "  ECHEC   SoundPlayer — l'audio Windows ne répond pas"; ok=1
+  fi
+  info "  NOTE    ffplay / players Linux : muets sous WSLg, ne pas s'en servir"
+
+  info "== Sons générés =="
+  cmd_status 2>/dev/null | grep -E 'crête|ABSENT' || true
+
+  info "== Notifications Windows =="
+  cn_toast_status | sed 's/^/  /'
+
+  info "== Hooks =="
+  cn_hooks_status
+
+  echo
+  (( ok == 0 )) && info "Tout est en place." || info "Des éléments manquent (voir ci-dessus)."
+  return 0
+}
+
+main() {
+  local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    install)   cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    volume)    cmd_volume "$@" ;;
+    toggle)    cmd_toggle "$@" ;;
+    notify)    cmd_notify "$@" ;;
+    test)      cmd_test "$@" ;;
+    status)    cmd_status ;;
+    doctor)    cmd_doctor ;;
+    ai-config) cn_ai_config "$@" ;;
+    ''|-h|--help|help) usage ;;
+    *) die "commande inconnue : $cmd (voir --help)" ;;
+  esac
+}
+
+main "$@"
